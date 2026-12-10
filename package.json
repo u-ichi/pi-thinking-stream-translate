@@ -1,0 +1,15 @@
+{
+  "name": "pi-thinking-stream-translate",
+  "version": "0.1.0",
+  "description": "Pi extension that translates streamed thinking (reasoning summaries) into another language, so RPC hosts such as T3 Code show it translated too.",
+  "keywords": ["pi-package", "pi-extension", "thinking", "translation"],
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": ["./extensions/thinking-stream-translate.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
