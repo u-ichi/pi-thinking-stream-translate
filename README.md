@@ -35,6 +35,7 @@ sequenceDiagram
 - `thinking_end` には訳文をつないだものを入れます。最後に保存されるメッセージ（`done`）の思考は原文のままなので、次のリクエストでモデルに送り返す思考は変わりません。
 - 翻訳に失敗したときや翻訳結果が空のときは、原文を表示します。
 - 翻訳のリクエストには、呼び出し元の設定のうち認証と通信の設定（`apiKey`、`headers`、`env`、`signal`、`transport`、`timeoutMs`、`maxRetries`、`maxRetryDelayMs`）だけを渡します。エージェント側の hook（`prepareRequest`、`transformContext` など）を渡すと、翻訳のリクエストがエージェントの1ターンとして扱われ、翻訳役が会話として答え始めるためです。
+- 既定（`PI_THINKING_TRANSLATE=auto`）では、`before_agent_start` と途中介入（`steer`）の入力文から送信元を判定します。T3 Code のツール・別スレッドのエージェント・定期実行タスク・リンク環境から自動送信されたターンや、結果ファイルの書き出し先だけを末尾に指定する非対話バッチ実行では翻訳リクエストを自動で省き、同じスレッドに人がメッセージや `steer` を送ったターンから翻訳を再開します。
 
 ## 設定
 
@@ -46,6 +47,8 @@ pi を起動する環境で、次の環境変数を設定します。
 | `PI_THINKING_PROVIDERS` | `google-ai-ultra:google-interactions` | 翻訳する provider と API の組を `provider:api` のカンマ区切りで書きます。ここに無い provider には触りません |
 | `PI_THINKING_MODEL` | `google-ai-ultra` では `gemini-3.5-flash-lite`、ほかは思考を出したモデル自身 | 翻訳に使うモデルの id。思考を出したモデルと同じ provider の認証で呼ぶので、同じ provider・API のモデルを指定します |
 | `PI_THINKING_SPLIT` | `google-interactions` は `delta`、ほかは `paragraph` | `delta` は届いた `thinking_delta` ごとに翻訳します。`paragraph` は空行までためて翻訳し、残りは思考の終わりで翻訳します |
+| `PI_THINKING_TRANSLATE` | `auto` | `auto` は自動送信ターンでの翻訳を省き、人が入力したターンだけ翻訳します。`1`（または `true`・`on`）で常時翻訳、`0`（または `false`・`off`）で常時無効に上書きできます |
+| `PI_THINKING_SKIP_PATTERN` | 未設定 | `auto` のときに追加で翻訳を省くプロンプトの正規表現を指定します |
 | `PI_THINKING_DEBUG` | 未設定 | 翻訳の失敗などを書き出すファイルのパス |
 
 ### 翻訳モデルと区切り方の選び方
