@@ -5,6 +5,9 @@
   "keywords": ["pi-package", "pi-extension", "thinking", "translation"],
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
   "pi": {
     "extensions": ["./extensions/thinking-stream-translate.ts"]
   },
