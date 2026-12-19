@@ -8,6 +8,8 @@ const mockState = {
 	mainCalls: 0,
 	translatorCalls: 0,
 	translatedText: "翻訳済みの思考",
+	codexMainCalls: 0,
+	codexTranslatorCalls: [] as Array<{ model: Record<string, unknown>; options: Record<string, unknown> }>,
 };
 
 registerHooks({
@@ -60,35 +62,75 @@ function makeMockStream(events: unknown[], finalResult?: unknown) {
 }
 
 (globalThis as Record<string, unknown>).__mockGetApiProvider = (api: string) => {
-	if (api !== "google-interactions") return undefined;
-	return {
-		streamSimple(model: { id: string }) {
-			if (model.id === "gemini-3.5-flash-lite") {
-				mockState.translatorCalls++;
-				return makeMockStream([], {
-					stopReason: "stop",
-					content: [{ type: "text", text: mockState.translatedText }],
-				});
-			}
-			mockState.mainCalls++;
-			return makeMockStream([
-				{ type: "thinking_delta", contentIndex: 0, delta: "**Plan**\nInspect files", partial: {} },
-				{ type: "thinking_end", contentIndex: 0, content: "**Plan**\nInspect files", partial: {} },
-				{ type: "text_delta", contentIndex: 1, delta: "Done", partial: {} },
-			]);
-		},
-	};
+	if (api === "google-interactions") {
+		return {
+			streamSimple(model: { id: string }) {
+				if (model.id === "gemini-3.5-flash-lite") {
+					mockState.translatorCalls++;
+					return makeMockStream([], {
+						stopReason: "stop",
+						content: [{ type: "text", text: mockState.translatedText }],
+					});
+				}
+				mockState.mainCalls++;
+				return makeMockStream([
+					{ type: "thinking_delta", contentIndex: 0, delta: "**Plan**\nInspect files", partial: {} },
+					{ type: "thinking_end", contentIndex: 0, content: "**Plan**\nInspect files", partial: {} },
+					{ type: "text_delta", contentIndex: 1, delta: "Done", partial: {} },
+				]);
+			},
+		};
+	}
+	if (api === "openai-codex-responses") {
+		return {
+			streamSimple(
+				model: Record<string, unknown>,
+				trContext: { messages: Array<{ content: unknown }> },
+				options: Record<string, unknown> = {},
+			) {
+				if (model.id === "gpt-6-luna" || model.id === "gpt-6.1-terra") {
+					mockState.codexTranslatorCalls.push({ model, options });
+					const userMsg = trContext.messages[1]?.content as Array<{ text: string }>;
+					const src = userMsg?.[0]?.text ?? "";
+					const translated = src.includes("Checking steer")
+						? "**steer を確認中**"
+						: "**テストを実行中**";
+					return makeMockStream([], {
+						stopReason: "stop",
+						content: [{ type: "text", text: translated }],
+					});
+				}
+				mockState.codexMainCalls++;
+				return makeMockStream([
+					{ type: "thinking_delta", contentIndex: 0, delta: "**Checking", partial: {} },
+					{ type: "thinking_delta", contentIndex: 0, delta: " steer**", partial: {} },
+					{ type: "thinking_delta", contentIndex: 0, delta: "\n\n", partial: {} },
+					{ type: "thinking_delta", contentIndex: 0, delta: "**Running", partial: {} },
+					{ type: "thinking_delta", contentIndex: 0, delta: " tests**", partial: {} },
+					{ type: "thinking_end", contentIndex: 0, content: "**Checking steer**\n\n**Running tests**", partial: {} },
+					{ type: "text_delta", contentIndex: 1, delta: "Finished", partial: {} },
+				]);
+			},
+		};
+	}
+	return undefined;
 };
 
 const mod = await import("../extensions/thinking-stream-translate.ts");
 const registerExtension = mod.default;
-const { classifyUserPrompt, isAutomatedPrompt, resolveTranslateMode } = mod;
+const {
+	classifyUserPrompt,
+	isAutomatedPrompt,
+	resolveTranslateMode,
+	resolveTranslatorModel,
+	resolveTranslatorModelId,
+} = mod;
 
-function setupExtensionHarness() {
-	const handlers = new Map<string, ((event: Record<string, unknown>) => void)[]>();
+function setupExtensionHarness(ctx?: Record<string, unknown>) {
+	const handlers = new Map<string, ((event: Record<string, unknown>, handlerCtx?: Record<string, unknown>) => void)[]>();
 	const providers = new Map<string, { api: string; streamSimple: (...args: unknown[]) => AsyncIterable<Record<string, unknown>> }>();
 	const pi = {
-		on(event: string, handler: (ev: Record<string, unknown>) => void) {
+		on(event: string, handler: (ev: Record<string, unknown>, handlerCtx?: Record<string, unknown>) => void) {
 			const list = handlers.get(event) ?? [];
 			list.push(handler);
 			handlers.set(event, list);
@@ -99,7 +141,7 @@ function setupExtensionHarness() {
 	};
 	registerExtension(pi);
 	const emit = (name: string, event: Record<string, unknown> = {}) => {
-		for (const fn of handlers.get(name) ?? []) fn(event);
+		for (const fn of handlers.get(name) ?? []) fn(event, ctx);
 	};
 	const collectDeltas = async () => {
 		const provider = providers.get("google-ai-ultra")!;
@@ -114,6 +156,149 @@ function setupExtensionHarness() {
 	};
 	return { emit, collectDeltas, providers };
 }
+
+test("registers both google-ai-ultra and openai-codex by default", () => {
+	const { providers } = setupExtensionHarness();
+	assert.equal(providers.get("google-ai-ultra")?.api, "google-interactions");
+	assert.equal(providers.get("openai-codex")?.api, "openai-codex-responses");
+});
+
+test("resolveTranslatorModelId and resolveTranslatorModel handle defaults, provider:model overrides, and thinkingLevelMap", () => {
+	assert.equal(resolveTranslatorModelId("google-ai-ultra", "gemini-4-neon", undefined), "gemini-3.5-flash-lite");
+	assert.equal(resolveTranslatorModelId("openai-codex", "gpt-6.3-astra", undefined), "gpt-6-luna");
+	assert.equal(
+		resolveTranslatorModelId("openai-codex", "gpt-6.3-astra", "openai-codex:gpt-6.1-terra,google-ai-ultra:gemini-3.5-flash-lite"),
+		"gpt-6.1-terra",
+	);
+	assert.equal(
+		resolveTranslatorModelId("google-ai-ultra", "gemini-4-neon", "openai-codex:gpt-6.1-terra"),
+		"gemini-3.5-flash-lite",
+	);
+	assert.equal(resolveTranslatorModelId("openai-codex", "gpt-6.3-astra", "gpt-6.2-sol"), "gpt-6.2-sol");
+	// Colon-bearing single model IDs (such as OpenRouter :free or Ollama :8b tags) stay intact.
+	const openRouterProviders = new Set(["openrouter", "openai-codex", "google-ai-ultra"]);
+	assert.equal(
+		resolveTranslatorModelId("openrouter", "anthropic/claude-opus-4", "google/gemma-4-26b-a4b-it:free", openRouterProviders),
+		"google/gemma-4-26b-a4b-it:free",
+	);
+	assert.equal(
+		resolveTranslatorModelId(
+			"openrouter",
+			"anthropic/claude-opus-4",
+			"openai-codex:gpt-6.1-terra,openrouter:google/gemma-4-26b-a4b-it:free",
+			openRouterProviders,
+		),
+		"google/gemma-4-26b-a4b-it:free",
+	);
+
+	const astraModel = {
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		provider: "openai-codex",
+		api: "openai-codex-responses",
+		baseUrl: "https://chatgpt.com/backend-api",
+		reasoning: true,
+		thinkingLevelMap: { off: null, low: "low", medium: "medium" },
+	};
+
+	// Without catalog lookup, synthetic translator clears gpt-6.3-astra's `off: null` thinkingLevelMap.
+	const synthetic = resolveTranslatorModel(astraModel as never, undefined, undefined);
+	assert.equal(synthetic.id, "gpt-6-luna");
+	assert.equal(synthetic.thinkingLevelMap, undefined);
+
+	// With catalog lookup, uses catalog gpt-6-luna descriptor while preserving resolved runtime baseUrl.
+	const catalogLuna = {
+		id: "gpt-6-luna",
+		name: "GPT-6 Luna",
+		provider: "openai-codex",
+		api: "openai-codex-responses",
+		baseUrl: "https://default.invalid",
+		reasoning: true,
+		thinkingLevelMap: { off: "none", low: "low" },
+	};
+	const resolved = resolveTranslatorModel(
+		{ ...astraModel, baseUrl: "https://custom.chatgpt.backend" } as never,
+		(p, id) => (p === "openai-codex" && id === "gpt-6-luna" ? (catalogLuna as never) : undefined),
+		undefined,
+	);
+	assert.equal(resolved.id, "gpt-6-luna");
+	assert.equal(resolved.baseUrl, "https://custom.chatgpt.backend");
+	assert.deepEqual(resolved.thinkingLevelMap, { off: "none", low: "low" });
+});
+
+test("translates openai-codex paragraph chunks with gpt-6-luna over SSE without leaking session or tier hooks", async () => {
+	delete process.env.PI_THINKING_TRANSLATE;
+	delete process.env.PI_THINKING_MODEL;
+	mockState.codexMainCalls = 0;
+	mockState.codexTranslatorCalls = [];
+
+	const catalogLuna = {
+		id: "gpt-6-luna",
+		name: "GPT-6 Luna",
+		provider: "openai-codex",
+		api: "openai-codex-responses",
+		baseUrl: "https://chatgpt.com/backend-api",
+		reasoning: true,
+		thinkingLevelMap: { off: "none", low: "low" },
+	};
+	const { emit, providers } = setupExtensionHarness({
+		modelRegistry: {
+			find(provider: string, id: string) {
+				if (provider === "openai-codex" && id === "gpt-6-luna") return catalogLuna;
+				return undefined;
+			},
+		},
+	});
+
+	emit("before_agent_start", { messageType: "user", prompt: "進捗を教えて" });
+
+	const codexProvider = providers.get("openai-codex")!;
+	const stream = codexProvider.streamSimple(
+		{
+			id: "gpt-6.3-astra",
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			thinkingLevelMap: { off: null, low: "low" },
+		},
+		{ messages: [{ role: "user", content: "進捗を教えて", timestamp: 1 }] },
+		{
+			apiKey: "test-token",
+			transport: "auto",
+			sessionId: "main-ws-session",
+			serviceTier: "priority",
+			reasoning: "high",
+			onPayload: () => ({ service_tier: "priority" }),
+		},
+	);
+
+	const events: Record<string, unknown>[] = [];
+	for await (const ev of stream) events.push(ev);
+
+	assert.equal(mockState.codexMainCalls, 1);
+	assert.equal(mockState.codexTranslatorCalls.length, 2);
+	for (const call of mockState.codexTranslatorCalls) {
+		assert.equal(call.model.id, "gpt-6-luna");
+		assert.deepEqual(call.model.thinkingLevelMap, { off: "none", low: "low" });
+		assert.equal(call.options.transport, "sse");
+		assert.equal(call.options.apiKey, "test-token");
+		assert.equal("sessionId" in call.options, false);
+		assert.equal("serviceTier" in call.options, false);
+		assert.equal("reasoning" in call.options, false);
+		assert.equal("onPayload" in call.options, false);
+	}
+
+	assert.deepEqual(
+		events.map((e) => ({ type: e.type, delta: e.delta, content: e.content })),
+		[
+			{ type: "thinking_delta", delta: "**steer を確認中**\n\n", content: undefined },
+			{ type: "thinking_delta", delta: "**テストを実行中**", content: undefined },
+			{ type: "thinking_end", delta: undefined, content: "**steer を確認中**\n\n**テストを実行中**" },
+			{ type: "text_delta", delta: "Finished", content: undefined },
+		],
+	);
+});
 
 test("classifyUserPrompt recognizes all four T3 automated provenance prefixes and batch directives", () => {
 	const automatedSamples = [

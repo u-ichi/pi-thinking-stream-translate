@@ -14,9 +14,10 @@
  * Environment:
  *   PI_THINKING_LANGUAGE      target language (default "Japanese")
  *   PI_THINKING_PROVIDERS     comma-separated provider:api pairs to translate
- *                             (default "google-ai-ultra:google-interactions")
+ *                             (default "google-ai-ultra:google-interactions,openai-codex:openai-codex-responses")
  *   PI_THINKING_MODEL         model id, from the same provider, used to translate
- *                             (default: gemini-3.5-flash-lite on google-ai-ultra, otherwise the model itself)
+ *                             (default: gemini-3.5-flash-lite on google-ai-ultra, gpt-6-luna on openai-codex,
+ *                             otherwise the model itself; accepts a single model id or provider:model pairs)
  *   PI_THINKING_SPLIT         "delta" translates each thinking delta, "paragraph" buffers text until a
  *                             blank line (default: "delta" for google-interactions, otherwise "paragraph")
  *   PI_THINKING_TRANSLATE     "auto" (default) skips automated turns, "1"/"true"/"on" always translates,
@@ -36,15 +37,27 @@ import {
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { appendFileSync } from "node:fs";
 
-const DEFAULT_PROVIDERS = "google-ai-ultra:google-interactions";
-const DEFAULT_TRANSLATORS: Record<string, string> = { "google-ai-ultra": "gemini-3.5-flash-lite" };
+const DEFAULT_PROVIDERS = "google-ai-ultra:google-interactions,openai-codex:openai-codex-responses";
+const DEFAULT_TRANSLATORS: Record<string, string> = {
+	"google-ai-ultra": "gemini-3.5-flash-lite",
+	"openai-codex": "gpt-6-luna",
+};
 
 // Gemini sends one complete summary section (heading and body) per thinking delta, so each
 // delta can be translated on its own. Token-streaming providers need paragraph buffering.
 const DELTA_APIS = new Set<string>(["google-interactions"]);
 
+// Responses API sessions keep a persistent WebSocket per sessionId; stateless parallel
+// translation calls run over HTTP SSE so they do not open extra concurrent WebSockets.
+const SSE_TRANSLATION_APIS = new Set<string>([
+	"openai-codex-responses",
+	"openai-responses",
+	"azure-openai-responses",
+]);
+
 // Only these caller options are passed to the translation request. The agent loop also passes
-// hooks such as prepareRequest and transformContext, which would turn it into an agent turn.
+// hooks such as prepareRequest, onPayload, serviceTier, sessionId, and transformContext, which
+// would alter the main session continuation or turn the translation into an agent turn.
 const PASSED_OPTIONS = ["apiKey", "headers", "env", "signal", "transport", "timeoutMs", "maxRetries", "maxRetryDelayMs"];
 
 // T3 Code prefixes messages sent through MCP tools, sibling agent threads, scheduled tasks,
@@ -58,6 +71,7 @@ const DELEGATED_TASK_WAKEUP = /^Delegated task node:delegated-task:/;
 
 export type TranslateMode = "auto" | "on" | "off";
 export type PromptClassification = "translate" | "skip" | "keep";
+export type ModelLookup = (provider: string, modelId: string) => Model<Api> | undefined;
 
 function debug(line: string) {
 	const file = process.env.PI_THINKING_DEBUG;
@@ -83,6 +97,59 @@ export function resolveTranslateMode(raw = process.env.PI_THINKING_TRANSLATE): T
 	if (normalized === "0" || normalized === "false" || normalized === "off" || normalized === "no") return "off";
 	if (normalized === "1" || normalized === "true" || normalized === "on" || normalized === "yes") return "on";
 	return "auto";
+}
+
+export function resolveTranslatorModelId(
+	provider: string,
+	fallbackModelId: string,
+	raw = process.env.PI_THINKING_MODEL,
+	knownProviders?: ReadonlySet<string>,
+): string {
+	const trimmed = raw?.trim();
+	if (!trimmed) return DEFAULT_TRANSLATORS[provider] || fallbackModelId;
+	const isProviderPrefix = (candidate: string) =>
+		knownProviders ? knownProviders.has(candidate) : candidate === provider || candidate in DEFAULT_TRANSLATORS;
+	let wildcard: string | undefined;
+	for (const entry of trimmed.split(",")) {
+		const part = entry.trim();
+		if (!part) continue;
+		const colon = part.indexOf(":");
+		if (colon > 0) {
+			const entryProvider = part.slice(0, colon).trim();
+			const entryModel = part.slice(colon + 1).trim();
+			if (isProviderPrefix(entryProvider)) {
+				if (entryProvider === provider && entryModel) return entryModel;
+				continue;
+			}
+		}
+		wildcard ??= part;
+	}
+	return wildcard || DEFAULT_TRANSLATORS[provider] || fallbackModelId;
+}
+
+export function resolveTranslatorModel(
+	model: Model<Api>,
+	lookupModel?: ModelLookup,
+	rawModelEnv = process.env.PI_THINKING_MODEL,
+	knownProviders?: ReadonlySet<string>,
+): Model<Api> {
+	const translatorId = resolveTranslatorModelId(model.provider, model.id, rawModelEnv, knownProviders);
+	if (translatorId === model.id) return model;
+	const catalogModel = lookupModel?.(model.provider, translatorId);
+	if (catalogModel && catalogModel.api === model.api) {
+		return {
+			...catalogModel,
+			baseUrl: model.baseUrl,
+			...(model.headers ? { headers: model.headers } : {}),
+		};
+	}
+	// Reset model-specific thinkingLevelMap (such as gpt-6.3-astra's `off: null`) when falling
+	// back to a synthetic descriptor so streamSimple's default `off` sends `effort: "none"`.
+	return {
+		...model,
+		id: translatorId,
+		thinkingLevelMap: undefined,
+	};
 }
 
 export function isAutomatedPrompt(text: string, customSkipPattern = process.env.PI_THINKING_SKIP_PATTERN): boolean {
@@ -113,13 +180,23 @@ function streamFor(api: Api) {
 	return provider.streamSimple;
 }
 
-async function translate(model: Model<Api>, text: string, options?: SimpleStreamOptions): Promise<string> {
+async function translate(
+	model: Model<Api>,
+	text: string,
+	options?: SimpleStreamOptions,
+	lookupModel?: ModelLookup,
+	knownProviders?: ReadonlySet<string>,
+): Promise<string> {
 	if (!text.trim()) return text;
 	try {
 		const passed: Record<string, unknown> = {};
 		for (const key of PASSED_OPTIONS) {
 			const value = (options as Record<string, unknown> | undefined)?.[key];
 			if (value !== undefined) passed[key] = value;
+		}
+		const translator = resolveTranslatorModel(model, lookupModel, process.env.PI_THINKING_MODEL, knownProviders);
+		if (SSE_TRANSLATION_APIS.has(translator.api) && (!passed.transport || passed.transport === "auto")) {
+			passed.transport = "sse";
 		}
 		const targetLanguage = process.env.PI_THINKING_LANGUAGE || "Japanese";
 		const context = {
@@ -128,7 +205,6 @@ async function translate(model: Model<Api>, text: string, options?: SimpleStream
 				{ role: "user", content: [{ type: "text", text: `<notes>\n${text.trim()}\n</notes>` }], timestamp: Date.now() },
 			],
 		} as TranscriptContext;
-		const translator = { ...model, id: process.env.PI_THINKING_MODEL || DEFAULT_TRANSLATORS[model.provider] || model.id };
 		const message = await streamFor(model.api)(translator, context, passed as SimpleStreamOptions).result();
 		const out = message.content
 			.flatMap((part) => (part.type === "text" ? [part.text] : []))
@@ -146,7 +222,11 @@ async function translate(model: Model<Api>, text: string, options?: SimpleStream
 	}
 }
 
-function createTranslatedStream(shouldTranslate: () => boolean) {
+function createTranslatedStream(
+	shouldTranslate: () => boolean,
+	getModelLookup: () => ModelLookup | undefined,
+	knownProviders?: ReadonlySet<string>,
+) {
 	return function translatedStream(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) {
 		if (!shouldTranslate()) {
 			debug("skipped translation for automated turn");
@@ -155,6 +235,7 @@ function createTranslatedStream(shouldTranslate: () => boolean) {
 		const inner = streamFor(model.api)(model, context, options);
 		const out = createAssistantMessageEventStream();
 		const byDelta = process.env.PI_THINKING_SPLIT ? process.env.PI_THINKING_SPLIT === "delta" : DELTA_APIS.has(model.api);
+		const lookupModel = getModelLookup();
 
 		// Every event goes through one ordered chain; translations start at once and run in parallel.
 		let chain: Promise<void> = Promise.resolve();
@@ -164,7 +245,7 @@ function createTranslatedStream(shouldTranslate: () => boolean) {
 		const translated = new Map<number, Promise<string>[]>();
 		const buffered = new Map<number, string>();
 		const emitText = (event: Extract<AssistantMessageEvent, { type: "thinking_delta" }>, text: string) => {
-			const pending = translate(model, text, options);
+			const pending = translate(model, text, options, lookupModel, knownProviders);
 			translated.get(event.contentIndex)?.push(pending) ?? translated.set(event.contentIndex, [pending]);
 			emit(pending.then((delta) => ({ ...event, delta })));
 		};
@@ -208,6 +289,14 @@ function createTranslatedStream(shouldTranslate: () => boolean) {
 
 export default function (pi: ExtensionAPI) {
 	let translateCurrentTurn = true;
+	let lookupModel: ModelLookup | undefined;
+
+	const captureRegistry = (ctx?: { modelRegistry?: { find?: ModelLookup } }) => {
+		const registry = ctx?.modelRegistry;
+		if (registry && typeof registry.find === "function") {
+			lookupModel = (provider, modelId) => registry.find!(provider, modelId);
+		}
+	};
 
 	const updateTurnDecision = (text: string) => {
 		const decision = classifyUserPrompt(text);
@@ -216,16 +305,19 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on("session_start", () => {
+	pi.on("session_start", (_event, ctx) => {
 		translateCurrentTurn = true;
+		captureRegistry(ctx);
 	});
 
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", (event, ctx) => {
+		captureRegistry(ctx);
 		if (event.messageType !== "user") return;
 		updateTurnDecision(event.prompt);
 	});
 
-	pi.on("input", (event) => {
+	pi.on("input", (event, ctx) => {
+		captureRegistry(ctx);
 		// Immediate steering or non-queued interactive typing updates the active turn; queued followUp
 		// prompts wait for their own before_agent_start so they do not alter the running turn.
 		if (event.streamingBehavior !== "steer" && !(event.source === "interactive" && !event.streamingBehavior)) return;
@@ -239,8 +331,13 @@ export default function (pi: ExtensionAPI) {
 		return translateCurrentTurn;
 	};
 
-	const streamSimple = createTranslatedStream(shouldTranslate);
-	for (const [provider, api] of parseProviders(process.env.PI_THINKING_PROVIDERS)) {
+	const configuredProviders = parseProviders(process.env.PI_THINKING_PROVIDERS);
+	const knownProviders = new Set<string>([
+		...Object.keys(DEFAULT_TRANSLATORS),
+		...configuredProviders.map(([provider]) => provider),
+	]);
+	const streamSimple = createTranslatedStream(shouldTranslate, () => lookupModel, knownProviders);
+	for (const [provider, api] of configuredProviders) {
 		pi.registerProvider(provider, { api, streamSimple });
 	}
 }
