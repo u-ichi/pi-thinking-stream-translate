@@ -31,6 +31,7 @@ sequenceDiagram
 ```
 
 - 設定した provider ごとに `pi.registerProvider(provider, { api, streamSimple })` で stream を置き換え、その中で API ごとの pi 組み込みの stream を呼びます。
+- `reasoning` を指定せずに `provider.stream()` 固有のオプション（`reasoningEffort`、`reasoningSummary`、`serviceTier`、`textVerbosity`、`thinkingLevel`、または `auto`・`none` 以外の `toolChoice`）を渡した場合は、思考を翻訳せずに組み込みの `stream` へ引数をそのまま渡します。
 - 思考の文字列が届いたらすぐ翻訳を始め、翻訳は並列に進めます。イベントは元の順番のまま流すので、遅い翻訳があると後のイベントは待ちますが、順番は入れ替わりません。
 - `thinking_end` には訳文をつないだものを入れます。最後に保存されるメッセージ（`done`）の思考は原文のままなので、次のリクエストでモデルに送り返す思考と署名は変わりません。
 - 翻訳に失敗したときや翻訳結果が空のときは、原文を表示します。

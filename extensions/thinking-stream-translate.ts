@@ -32,6 +32,7 @@ import {
 	getApiProvider,
 	type Model,
 	type SimpleStreamOptions,
+	type StreamOptions,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -174,10 +175,35 @@ export function classifyUserPrompt(text: string, customSkipPattern = process.env
 	return "translate";
 }
 
-function streamFor(api: Api) {
+const RAW_STREAM_OPTION_KEYS = [
+	"reasoningEffort",
+	"reasoningSummary",
+	"serviceTier",
+	"textVerbosity",
+	"thinkingLevel",
+] as const;
+
+export function isRawStreamOptions(options?: StreamOptions | Record<string, unknown>): boolean {
+	if (!options) return false;
+	const record = options as Record<string, unknown>;
+	if (record.reasoning !== undefined) return false;
+	if (RAW_STREAM_OPTION_KEYS.some((key) => Object.hasOwn(options, key))) return true;
+	const toolChoice = record.toolChoice;
+	return toolChoice !== undefined && toolChoice !== "auto" && toolChoice !== "none";
+}
+
+function builtInProvider(api: Api) {
 	const provider = getApiProvider(api);
 	if (!provider) throw new Error(`thinking-stream-translate: no built-in stream for api ${api}`);
-	return provider.streamSimple;
+	return provider;
+}
+
+function rawStreamFor(api: Api) {
+	return builtInProvider(api).stream;
+}
+
+function streamFor(api: Api) {
+	return builtInProvider(api).streamSimple;
 }
 
 async function translate(
@@ -228,6 +254,10 @@ function createTranslatedStream(
 	knownProviders?: ReadonlySet<string>,
 ) {
 	return function translatedStream(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) {
+		if (isRawStreamOptions(options)) {
+			debug("skipped translation for raw stream options");
+			return rawStreamFor(model.api)(model, context, options);
+		}
 		if (!shouldTranslate()) {
 			debug("skipped translation for automated turn");
 			return streamFor(model.api)(model, context, options);
