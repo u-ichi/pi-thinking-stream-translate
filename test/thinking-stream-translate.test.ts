@@ -4,12 +4,20 @@ import test from "node:test";
 
 // Provide an in-memory stub for @earendil-works/pi-ai and @earendil-works/pi-coding-agent so
 // `node --test` runs standalone without external network or peer-dependency installation.
+type CodexCall = {
+	model: Record<string, unknown>;
+	context: { messages: Array<{ content: unknown }> };
+	options: Record<string, unknown>;
+};
+
 const mockState = {
 	mainCalls: 0,
 	translatorCalls: 0,
 	translatedText: "翻訳済みの思考",
-	codexMainCalls: 0,
-	codexTranslatorCalls: [] as Array<{ model: Record<string, unknown>; options: Record<string, unknown> }>,
+	googleRawCalls: [] as CodexCall[],
+	codexRawCalls: [] as CodexCall[],
+	codexMainCalls: [] as CodexCall[],
+	codexTranslatorCalls: [] as CodexCall[],
 };
 
 registerHooks({
@@ -64,6 +72,10 @@ function makeMockStream(events: unknown[], finalResult?: unknown) {
 (globalThis as Record<string, unknown>).__mockGetApiProvider = (api: string) => {
 	if (api === "google-interactions") {
 		return {
+			stream(model: CodexCall["model"], context: CodexCall["context"], options: CodexCall["options"]) {
+				mockState.googleRawCalls.push({ model, context, options });
+				return makeMockStream([{ type: "thinking_delta", contentIndex: 0, delta: "Original Google", partial: {} }]);
+			},
 			streamSimple(model: { id: string }) {
 				if (model.id === "gemini-3.5-flash-lite") {
 					mockState.translatorCalls++;
@@ -83,13 +95,17 @@ function makeMockStream(events: unknown[], finalResult?: unknown) {
 	}
 	if (api === "openai-codex-responses") {
 		return {
+			stream(model: CodexCall["model"], context: CodexCall["context"], options: CodexCall["options"]) {
+				mockState.codexRawCalls.push({ model, context, options });
+				return makeMockStream([{ type: "thinking_delta", contentIndex: 0, delta: "Original", partial: {} }]);
+			},
 			streamSimple(
 				model: Record<string, unknown>,
 				trContext: { messages: Array<{ content: unknown }> },
 				options: Record<string, unknown> = {},
 			) {
 				if (model.id === "gpt-6-luna" || model.id === "gpt-6.1-terra") {
-					mockState.codexTranslatorCalls.push({ model, options });
+					mockState.codexTranslatorCalls.push({ model, context: trContext, options });
 					const userMsg = trContext.messages[1]?.content as Array<{ text: string }>;
 					const src = userMsg?.[0]?.text ?? "";
 					const translated = src.includes("Checking steer")
@@ -100,7 +116,7 @@ function makeMockStream(events: unknown[], finalResult?: unknown) {
 						content: [{ type: "text", text: translated }],
 					});
 				}
-				mockState.codexMainCalls++;
+				mockState.codexMainCalls.push({ model, context: trContext, options });
 				return makeMockStream([
 					{ type: "thinking_delta", contentIndex: 0, delta: "**Checking", partial: {} },
 					{ type: "thinking_delta", contentIndex: 0, delta: " steer**", partial: {} },
@@ -121,6 +137,7 @@ const registerExtension = mod.default;
 const {
 	classifyUserPrompt,
 	isAutomatedPrompt,
+	isRawStreamOptions,
 	resolveTranslateMode,
 	resolveTranslatorModel,
 	resolveTranslatorModelId,
@@ -226,10 +243,83 @@ test("resolveTranslatorModelId and resolveTranslatorModel handle defaults, provi
 	assert.deepEqual(resolved.thinkingLevelMap, { off: "none", low: "low" });
 });
 
+test("isRawStreamOptions recognizes raw stream options only without simple reasoning", () => {
+	assert.equal(isRawStreamOptions({ reasoningEffort: "medium" }), true);
+	assert.equal(isRawStreamOptions({ reasoningEffort: "none" }), true);
+	assert.equal(isRawStreamOptions({ reasoningEffort: undefined }), true);
+	assert.equal(isRawStreamOptions({ reasoningSummary: "auto" }), true);
+	assert.equal(isRawStreamOptions({ reasoningSummary: null }), true);
+	assert.equal(isRawStreamOptions({ serviceTier: "priority" }), true);
+	assert.equal(isRawStreamOptions({ textVerbosity: "low" }), true);
+	assert.equal(isRawStreamOptions({ thinkingLevel: "HIGH" }), true);
+	assert.equal(isRawStreamOptions({ toolChoice: "required" }), true);
+	assert.equal(isRawStreamOptions({ toolChoice: "any" }), true);
+	assert.equal(isRawStreamOptions({ toolChoice: "auto" }), false);
+	assert.equal(isRawStreamOptions({ toolChoice: "none" }), false);
+	assert.equal(isRawStreamOptions({ reasoning: "high", reasoningEffort: "medium" }), false);
+	assert.equal(isRawStreamOptions({ reasoning: "high", serviceTier: "priority" }), false);
+	assert.equal(isRawStreamOptions({}), false);
+	assert.equal(isRawStreamOptions(undefined), false);
+});
+
+for (const [label, rawOptions] of [
+	["reasoningEffort=medium", { reasoningEffort: "medium", onPayload: (payload: unknown) => payload }],
+	["reasoningEffort=none", { reasoningEffort: "none", onPayload: (payload: unknown) => payload }],
+	["reasoningEffort=undefined", { reasoningEffort: undefined, onPayload: (payload: unknown) => payload }],
+	["serviceTier+toolChoice=required", { serviceTier: "priority", toolChoice: "required" }],
+] as const) {
+	test(`passes ${label} on openai-codex to stream even when translation is forced`, async (t) => {
+		process.env.PI_THINKING_TRANSLATE = "1";
+		t.after(() => { delete process.env.PI_THINKING_TRANSLATE; });
+		mockState.codexRawCalls = [];
+		mockState.codexMainCalls = [];
+		mockState.codexTranslatorCalls = [];
+
+		const provider = setupExtensionHarness().providers.get("openai-codex")!;
+		const model = { id: "gpt-6.3-astra", provider: "openai-codex", api: "openai-codex-responses" };
+		const context = { messages: [] };
+		const options = Object.freeze({ ...rawOptions });
+		const events = await Array.fromAsync(provider.streamSimple(model, context, options));
+
+		assert.equal(mockState.codexRawCalls.length, 1);
+		const [call] = mockState.codexRawCalls;
+		assert.equal(call.model, model);
+		assert.equal(call.context, context);
+		assert.equal(call.options, options);
+		assert.equal("maxTokens" in call.options, false);
+		assert.equal(mockState.codexMainCalls.length, 0);
+		assert.equal(mockState.codexTranslatorCalls.length, 0);
+		assert.equal(events[0].delta, "Original");
+	});
+}
+
+test("passes google-interactions thinkingLevel and toolChoice=any to stream even when translation is forced", async (t) => {
+	process.env.PI_THINKING_TRANSLATE = "1";
+	t.after(() => { delete process.env.PI_THINKING_TRANSLATE; });
+	mockState.googleRawCalls = [];
+	mockState.mainCalls = 0;
+	mockState.translatorCalls = 0;
+
+	const provider = setupExtensionHarness().providers.get("google-ai-ultra")!;
+	const model = { id: "gemini-4-neon", provider: "google-ai-ultra", api: "google-interactions" };
+	const context = { messages: [] };
+	const options = Object.freeze({ thinkingLevel: "HIGH", toolChoice: "any" });
+	const events = await Array.fromAsync(provider.streamSimple(model, context, options));
+
+	assert.equal(mockState.googleRawCalls.length, 1);
+	const [call] = mockState.googleRawCalls;
+	assert.equal(call.model, model);
+	assert.equal(call.context, context);
+	assert.equal(call.options, options);
+	assert.equal(mockState.mainCalls, 0);
+	assert.equal(mockState.translatorCalls, 0);
+	assert.equal(events[0].delta, "Original Google");
+});
+
 test("translates openai-codex paragraph chunks with gpt-6-luna over SSE without leaking session or tier hooks", async () => {
 	delete process.env.PI_THINKING_TRANSLATE;
 	delete process.env.PI_THINKING_MODEL;
-	mockState.codexMainCalls = 0;
+	mockState.codexMainCalls = [];
 	mockState.codexTranslatorCalls = [];
 
 	const catalogLuna = {
@@ -276,7 +366,7 @@ test("translates openai-codex paragraph chunks with gpt-6-luna over SSE without 
 	const events: Record<string, unknown>[] = [];
 	for await (const ev of stream) events.push(ev);
 
-	assert.equal(mockState.codexMainCalls, 1);
+	assert.equal(mockState.codexMainCalls.length, 1);
 	assert.equal(mockState.codexTranslatorCalls.length, 2);
 	for (const call of mockState.codexTranslatorCalls) {
 		assert.equal(call.model.id, "gpt-6-luna");
