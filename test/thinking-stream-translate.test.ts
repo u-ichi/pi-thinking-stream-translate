@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
+
+beforeEach(() => {
+	delete process.env.T3CODE_THREAD_ID;
+});
 
 // Provide an in-memory stub for @earendil-works/pi-ai and @earendil-works/pi-coding-agent so
 // `node --test` runs standalone without external network or peer-dependency installation.
@@ -568,28 +572,63 @@ test("translates openai-codex paragraph chunks with gpt-6-luna over SSE without 
 	);
 });
 
-test("classifyUserPrompt recognizes all four T3 automated provenance prefixes and batch directives", () => {
-	const automatedSamples = [
-		"[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\nRun checks",
+const agentPrompt = '[T3 Code: the agent in T3 thread "132adafc-eb47-488f-92ab-d51200f4b31d" sent this message, not the user.]\n\nAudit diff';
+const scheduledPrompt = '[T3 Code: scheduled task "nightly-audit" sent this prompt, not the user typing in this chat.]\nCheck logs';
+const toolsHeader = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+const completion = 'Delegated task "Review" [completed] in child thread thread:delegated-task:abc (…9bab):\nDone';
+
+test("classifyUserPrompt distinguishes top-level threads, child threads and missing thread IDs", () => {
+	const agentSamples = [
+		agentPrompt,
+		'[T3 Code: the agent in T3 thread "abc" on linked environment "remote" sent this message, not the user.]\nSync',
 		"[T3 Code: the agent in T3 thread thread_abc sent this message, not the user.]\nAudit diff",
-		"[T3 Code: scheduled task nightly-audit sent this prompt, not the user.]\nCheck logs",
 		"[T3 Code: an agent in a linked environment sent this message, not from the user.]\nSync",
+	];
+	const automatedSamples = [
+		scheduledPrompt,
+		"[T3 Code: scheduled task nightly-audit sent this prompt, not the user.]\nCheck logs",
+		toolsHeader + "Run checks",
+		toolsHeader + "Read and follow the full prompt in this file:\n/tmp/runs/20261214/t3-full-prompt\n",
+		agentPrompt.replace("Audit diff", "Read and follow the full prompt in this file:\n/tmp/runs/20261214/codex-prompt\n"),
+		agentPrompt.replace("Audit diff", "Implement feature.\nWrite JSON matching /tmp/schemas/impl.json to this absolute path:\n/tmp/runs/20261214/result.json\n"),
 		"Review the diff from main to HEAD.\nWrite the full result to this absolute path:\n/tmp/runs/20261214/review.md\n",
 		"Implement feature.\nWrite JSON matching /tmp/schemas/impl.json to this absolute path:\n/tmp/runs/20261214/result.json\n",
 		"Read and follow the full prompt in /tmp/runs/20261214/orca-prompt\n",
 		"Read and follow the full prompt in this file:\n/tmp/runs/20261214/t3-full-prompt\n",
+		"Read and follow the full prompt in this file:\n/tmp/runs/20261214/continue-prompt\n",
 	];
-	for (const sample of automatedSamples) {
-		assert.equal(isAutomatedPrompt(sample), true, `expected automated: ${sample}`);
-		assert.equal(classifyUserPrompt(sample), "skip", `expected skip: ${sample}`);
+	const wakeups = [
+		completion,
+		"Delegated task [failed] in child thread thread:delegated-task:abc (…1234):\nFailed",
+		"Delegated task [cancelled] (…1234). Use task_status with taskId abc to read the result.",
+		'Delegated task "Audit" [interrupted] (…1234):\nStopped',
+		"Delegated task abc reached a terminal state. Use task_status with taskId abc to read the result.",
+		"Delegated task node:delegated-task:abc (Audit) [completed]:\nAll good",
+	];
+	for (const [threadId, expected] of [
+		["mcp:launch:abc", "translate"],
+		["132adafc-eb47-488f-92ab-d51200f4b31d", "translate"],
+		["thread:delegated-task:abc", "skip"],
+		["thread:subagent:abc", "skip"],
+		["", "skip"],
+		[undefined, "skip"],
+	] as const) {
+		for (const sample of agentSamples) {
+			assert.equal(isAutomatedPrompt(sample, "", threadId), expected === "skip", `${threadId}: ${sample}`);
+			assert.equal(classifyUserPrompt(sample, "", threadId), expected, `${threadId}: ${sample}`);
+		}
+		for (const sample of automatedSamples) {
+			assert.equal(isAutomatedPrompt(sample, "", threadId), true, sample);
+			assert.equal(classifyUserPrompt(sample, "", threadId), "skip", sample);
+		}
+		for (const sample of wakeups) {
+			assert.equal(classifyUserPrompt(sample, "", threadId), "keep", sample);
+		}
+		assert.equal(classifyUserPrompt("Custom batch header\nDo work", "^Custom batch header", threadId), "skip");
 	}
 
 	assert.equal(classifyUserPrompt("このスレッドの対応を進めて"), "translate");
 	assert.equal(classifyUserPrompt(""), "translate"); // image-only prompt
-	assert.equal(
-		classifyUserPrompt("Delegated task node:delegated-task:abc (Audit) [completed]:\nAll good"),
-		"keep",
-	);
 	assert.equal(isAutomatedPrompt("Custom batch header\nDo work", "^Custom batch header"), true);
 });
 
@@ -602,6 +641,45 @@ test("resolveTranslateMode handles auto, on, and off values", () => {
 	assert.equal(resolveTranslateMode("1"), "on");
 	assert.equal(resolveTranslateMode("true"), "on");
 	assert.equal(resolveTranslateMode("ON"), "on");
+});
+
+test("top-level threads translate agent messages but skip scheduled tasks and T3 Code tools", async () => {
+	process.env.T3CODE_THREAD_ID = "mcp:launch:abc";
+	delete process.env.PI_THINKING_TRANSLATE;
+	const { emit, collectDeltas } = setupExtensionHarness();
+	mockState.translatorCalls = 0;
+	emit("before_agent_start", { messageType: "user", prompt: agentPrompt });
+	await collectDeltas();
+	assert.equal(mockState.translatorCalls, 1);
+
+	emit("before_agent_start", { messageType: "user", prompt: scheduledPrompt });
+	await collectDeltas();
+	assert.equal(mockState.translatorCalls, 1);
+
+	process.env.T3CODE_THREAD_ID = "mcp:11111111-2222-3333-4444-555555555555";
+	emit("before_agent_start", {
+		messageType: "user",
+		prompt: toolsHeader + "Read and follow the full prompt in this file:\n/tmp/runs/20261214/t3-full-prompt\n",
+	});
+	await collectDeltas();
+	assert.equal(mockState.translatorCalls, 1);
+});
+
+test("child threads skip agent messages and keep skipping after a completion", async () => {
+	process.env.T3CODE_THREAD_ID = "thread:delegated-task:abc";
+	delete process.env.PI_THINKING_TRANSLATE;
+	const { emit, collectDeltas } = setupExtensionHarness();
+	mockState.mainCalls = 0;
+	mockState.translatorCalls = 0;
+	emit("before_agent_start", { messageType: "user", prompt: agentPrompt });
+	await collectDeltas();
+	assert.equal(mockState.mainCalls, 1);
+	assert.equal(mockState.translatorCalls, 0);
+
+	emit("before_agent_start", { messageType: "user", prompt: completion });
+	await collectDeltas();
+	assert.equal(mockState.mainCalls, 2);
+	assert.equal(mockState.translatorCalls, 0);
 });
 
 test("skips automated turns without double-starting stream, survives compaction, and resumes on human input or steer", async () => {
