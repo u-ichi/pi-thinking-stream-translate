@@ -15,6 +15,11 @@ const mockState = {
 	translatorCalls: 0,
 	translatedText: "翻訳済みの思考",
 	googleRawCalls: [] as CodexCall[],
+	translatorRequests: [] as CodexCall[],
+	translatorErrors: 0,
+	mainThinking: ["Plan"],
+	translatorInFlight: 0,
+	translatorMaxInFlight: 0,
 	codexRawCalls: [] as CodexCall[],
 	codexMainCalls: [] as CodexCall[],
 	codexTranslatorCalls: [] as CodexCall[],
@@ -93,6 +98,33 @@ function makeMockStream(events: unknown[], finalResult?: unknown) {
 			},
 		};
 	}
+	if (api === "anthropic-messages" || api === "openai-completions") {
+		return {
+			streamSimple(model: CodexCall["model"], context: CodexCall["context"], options: CodexCall["options"]) {
+				if (context.messages.length === 0) {
+					return makeMockStream([
+						...mockState.mainThinking.map((delta) => ({ type: "thinking_delta", contentIndex: 0, delta, partial: {} })),
+						{ type: "thinking_end", contentIndex: 0, content: mockState.mainThinking.join(""), partial: {} },
+					]);
+				}
+				mockState.translatorRequests.push({ model, context, options });
+				if (mockState.translatorErrors > 0) {
+					mockState.translatorErrors--;
+					return makeMockStream([], { stopReason: "error", errorMessage: "429 capacity_exhausted", content: [] });
+				}
+				mockState.translatorInFlight++;
+				mockState.translatorMaxInFlight = Math.max(mockState.translatorMaxInFlight, mockState.translatorInFlight);
+				return {
+					async *[Symbol.asyncIterator]() {},
+					async result() {
+						await new Promise((resolve) => setTimeout(resolve, 10));
+						mockState.translatorInFlight--;
+						return { stopReason: "stop", content: [{ type: "text", text: mockState.translatedText }] };
+					},
+				};
+			},
+		};
+	}
 	if (api === "openai-codex-responses") {
 		return {
 			stream(model: CodexCall["model"], context: CodexCall["context"], options: CodexCall["options"]) {
@@ -153,6 +185,7 @@ function setupExtensionHarness(ctx?: Record<string, unknown>) {
 			handlers.set(event, list);
 		},
 		registerProvider(name: string, cfg: { api: string; streamSimple: (...args: unknown[]) => AsyncIterable<Record<string, unknown>> }) {
+			assert.ok(!providers.has(name), `registered twice: ${name}`);
 			providers.set(name, cfg);
 		},
 	};
@@ -174,10 +207,155 @@ function setupExtensionHarness(ctx?: Record<string, unknown>) {
 	return { emit, collectDeltas, providers };
 }
 
-test("registers both google-ai-ultra and openai-codex by default", () => {
+const claude = { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-5-5" };
+const localModel = { provider: "local-llm", api: "openai-completions", id: "local-model" };
+
+function registry(models: unknown[], registered: { native?: Record<string, unknown>; configs?: Record<string, unknown> } = {}) {
+	return {
+		getAvailable: () => models,
+		getRegisteredNativeProvider: (provider: string) => registered.native?.[provider],
+		getRegisteredProviderConfig: (provider: string) => registered.configs?.[provider],
+	};
+}
+
+test("registers Google, Codex and Anthropic by default", () => {
+	delete process.env.PI_THINKING_PROVIDERS;
 	const { providers } = setupExtensionHarness();
+	assert.equal(providers.size, 3);
 	assert.equal(providers.get("google-ai-ultra")?.api, "google-interactions");
 	assert.equal(providers.get("openai-codex")?.api, "openai-codex-responses");
+	assert.equal(providers.get("anthropic")?.api, "anthropic-messages");
+});
+
+test("session_start adds only supported single-API providers once", () => {
+	process.env.PI_THINKING_PROVIDERS = "";
+	const { emit, providers } = setupExtensionHarness({
+		modelRegistry: registry([
+			claude, localModel,
+			{ ...claude, provider: "mixed" },
+			{ ...localModel, provider: "mixed" },
+			{ provider: "unsupported", api: "unknown" },
+		]),
+	});
+	emit("session_start");
+	assert.equal(providers.get(localModel.provider)?.api, localModel.api);
+	assert.equal(providers.size, 4);
+	emit("session_start");
+	assert.equal(providers.size, 4);
+});
+
+test("session_start leaves a native provider registered by another extension", () => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	const native = { ...localModel, provider: "native-llm" };
+	const { emit, providers } = setupExtensionHarness({
+		modelRegistry: registry([native, localModel], { native: { "native-llm": { id: "native-llm" } } }),
+	});
+	emit("session_start");
+	assert.equal(providers.has("native-llm"), false);
+	assert.equal(providers.get(localModel.provider)?.api, localModel.api);
+});
+
+test("session_start leaves another extension's streamSimple in place", () => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	const proxy = { ...localModel, provider: "proxy" };
+	const { emit, providers } = setupExtensionHarness({
+		modelRegistry: registry([proxy], { configs: { proxy: { api: proxy.api, streamSimple: () => "other extension" } } }),
+	});
+	emit("session_start");
+	assert.equal(providers.has("proxy"), false);
+});
+
+test("session_start after /reload replaces this extension's earlier stream", () => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	const first = setupExtensionHarness({ modelRegistry: registry([localModel]) });
+	first.emit("session_start");
+	const earlier = first.providers.get(localModel.provider)!.streamSimple;
+	const reloaded = setupExtensionHarness({
+		modelRegistry: registry([localModel], { configs: { [localModel.provider]: { api: localModel.api, streamSimple: earlier } } }),
+	});
+	reloaded.emit("session_start");
+	const current = reloaded.providers.get(localModel.provider)?.streamSimple;
+	assert.ok(current);
+	assert.notEqual(current, earlier);
+});
+
+test("explicit PI_THINKING_PROVIDERS disables discovery", (t) => {
+	process.env.PI_THINKING_PROVIDERS = "anthropic:anthropic-messages";
+	t.after(() => { delete process.env.PI_THINKING_PROVIDERS; });
+	const { emit, providers } = setupExtensionHarness({ modelRegistry: registry([localModel]) });
+	emit("session_start");
+	assert.deepEqual([...providers.keys()], ["anthropic"]);
+});
+
+test("translates Claude with Haiku and a local model with itself without session hooks", async () => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	delete process.env.PI_THINKING_MODEL;
+	delete process.env.PI_THINKING_TRANSLATE;
+	const { emit, providers } = setupExtensionHarness({ modelRegistry: registry([claude, localModel]) });
+	emit("session_start");
+	for (const [model, expected] of [[claude, "claude-haiku-5-5"], [localModel, "local-model"]] as const) {
+		mockState.translatorRequests = [];
+		const stream = providers.get(model.provider)!.streamSimple(model, { messages: [] }, {
+			sessionId: "main", prepareRequest() {}, onPayload() {}, transformContext() {},
+		});
+		const events = await Array.fromAsync(stream);
+		assert.equal(events[0].delta, mockState.translatedText);
+		assert.equal(events[1].content, mockState.translatedText);
+		assert.equal(mockState.translatorRequests.length, 1);
+		const [request] = mockState.translatorRequests;
+		assert.equal(request.model.id, expected);
+		assert.deepEqual(request.options, {});
+	}
+});
+
+test("retries a translation that fails with a capacity error", async () => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	delete process.env.PI_THINKING_MODEL;
+	delete process.env.PI_THINKING_TRANSLATE;
+	const { emit, providers } = setupExtensionHarness({ modelRegistry: registry([localModel]) });
+	emit("session_start");
+	mockState.translatorRequests = [];
+	mockState.translatorErrors = 1;
+	const events = await Array.fromAsync(providers.get(localModel.provider)!.streamSimple(localModel, { messages: [] }, {}));
+	assert.equal(events[0].delta, mockState.translatedText);
+	assert.equal(mockState.translatorRequests.length, 2);
+});
+
+test("stops retrying and skips queued translations after the turn is aborted", async (t) => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	delete process.env.PI_THINKING_MODEL;
+	delete process.env.PI_THINKING_TRANSLATE;
+	t.after(() => { mockState.mainThinking = ["Plan"]; mockState.translatorErrors = 0; });
+	mockState.mainThinking = ["A\n\n", "B"];
+	mockState.translatorRequests = [];
+	mockState.translatorErrors = 1;
+	const { emit, providers } = setupExtensionHarness({ modelRegistry: registry([localModel]) });
+	emit("session_start");
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 50);
+	const started = Date.now();
+	const events = await Array.fromAsync(providers.get(localModel.provider)!.streamSimple(localModel, { messages: [] }, { signal: controller.signal }));
+	assert.equal(mockState.translatorRequests.length, 1);
+	assert.ok(Date.now() - started < 400);
+	assert.deepEqual(events.filter((event) => event.type === "thinking_delta").map((event) => event.delta), ["A\n\n", "B"]);
+});
+
+test("translates a model's own thinking one paragraph at a time and a separate translator in parallel", async (t) => {
+	delete process.env.PI_THINKING_PROVIDERS;
+	delete process.env.PI_THINKING_MODEL;
+	delete process.env.PI_THINKING_TRANSLATE;
+	t.after(() => { mockState.mainThinking = ["Plan"]; });
+	mockState.mainThinking = ["First\n\n", "Second\n\n", "Third"];
+	const { emit, providers } = setupExtensionHarness({ modelRegistry: registry([claude, localModel]) });
+	emit("session_start");
+	for (const [model, expectedMax] of [[localModel, 1], [claude, 3]] as const) {
+		mockState.translatorRequests = [];
+		mockState.translatorMaxInFlight = 0;
+		const events = await Array.fromAsync(providers.get(model.provider)!.streamSimple(model, { messages: [] }, {}));
+		assert.equal(mockState.translatorRequests.length, 3);
+		assert.equal(mockState.translatorMaxInFlight, expectedMax);
+		assert.equal(events.filter((event) => event.type === "thinking_delta").length, 3);
+	}
 });
 
 test("resolveTranslatorModelId and resolveTranslatorModel handle defaults, provider:model overrides, and thinkingLevelMap", () => {
