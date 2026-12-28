@@ -38,7 +38,11 @@ sequenceDiagram
 - `thinking_end` には訳文をつないだものを入れます。最後に保存されるメッセージ（`done`）の思考は原文のままなので、次のリクエストでモデルに送り返す思考と署名は変わりません。
 - 翻訳のリクエストがエラーで終わったとき（同時に受けられる数が少ないローカルのサーバーが返す 429 など）は、0.5秒後と1.5秒後に送り直します。それでも失敗したときや翻訳結果が空のときは、原文を表示します。
 - 翻訳のリクエストには、呼び出し元の設定のうち認証と通信の設定（`apiKey`、`headers`、`env`、`signal`、`transport`、`timeoutMs`、`maxRetries`、`maxRetryDelayMs`）だけを渡します。エージェント側の hook（`prepareRequest`、`onPayload`、`transformContext` など）や `sessionId`・`serviceTier`・`reasoning` を渡すと、本体のセッション継続やサービスティアに影響したり、翻訳役が会話として答え始めたりするためです。Responses API（`openai-codex-responses` など）で `transport` が未指定または `auto` のときは、並列の単発翻訳で余分な WebSocket 接続を開かないよう HTTP SSE（`sse`）で送信します。
-- 既定（`PI_THINKING_TRANSLATE=auto`）では、`before_agent_start` と途中介入（`steer`）の入力文から送信元を判定します。T3 Code のツール・別スレッドのエージェント・定期実行タスク・リンク環境から自動送信されたターンや、結果ファイルの書き出し先だけを末尾に指定する非対話バッチ実行では翻訳リクエストを自動で省き、同じスレッドに人がメッセージや `steer` を送ったターンから翻訳を再開します。
+- 既定（`PI_THINKING_TRANSLATE=auto`）では、`before_agent_start` と途中介入（`steer`）の入力文と、T3 Code が Pi に渡す環境変数 `T3CODE_THREAD_ID` から、人が読む会話のターンかを判定します。次のターンでは翻訳リクエストを省き、同じ会話に人がメッセージや `steer` を送ったターンから翻訳を再開します。
+  - T3 Code の定期実行タスクと、T3 Code のツールが送ったターン
+  - T3 Code の子スレッド（`T3CODE_THREAD_ID` が `thread:delegated-task:` か `thread:subagent:` で始まる会話）と、`T3CODE_THREAD_ID` が無い環境で、別の会話やリンク環境のエージェントが送ったターン
+  - 結果ファイルの書き出し先を末尾に指定するか、プロンプトのファイルを読むよう指示するだけの非対話バッチ実行のターン
+- T3 Code のトップレベルの会話では、エージェントが `t3_thread_launch` で作った会話や別の会話から引き継いだ会話を含め、別の会話やリンク環境のエージェントが送ったターンも翻訳します。T3 Code のツールからの送信は T3 Code の外のバッチ実行にも使われるため、トップレベルの会話でも翻訳を省きます。委任した作業の完了通知で始まるターンは、直前のターンの判定を引き継ぎます。
 
 ## 設定
 
@@ -50,7 +54,7 @@ pi を起動する環境で、次の環境変数を設定します。
 | `PI_THINKING_PROVIDERS` | 未設定または空なら利用可能な全 provider（下記の制限あり） | 対象を限定するには `provider:api` の組をカンマ区切りで指定します。指定すると自動検出を行わず、指定した組だけを登録します |
 | `PI_THINKING_MODEL` | `google-ai-ultra` は `gemini-3.5-flash-lite`、`openai-codex` は `gpt-6-luna`、`anthropic` は `claude-haiku-5-5`、ほかは思考を出したモデル自身 | 翻訳に使うモデルの id。思考を出したモデルと同じ provider の認証で呼ぶので、同じ provider・API のモデルを指定します。単一のモデル id のほか、`openai-codex:gpt-6.1-terra` のような `provider:model` のカンマ区切りでも指定できます |
 | `PI_THINKING_SPLIT` | `google-interactions` は `delta`、ほかは `paragraph` | `delta` は届いた `thinking_delta` ごとに翻訳します。`paragraph` は空行までためて翻訳し、残りは思考の終わりで翻訳します |
-| `PI_THINKING_TRANSLATE` | `auto` | `auto` は自動送信ターンでの翻訳を省き、人が入力したターンだけ翻訳します。`1`（または `true`・`on`）で常時翻訳、`0`（または `false`・`off`）で常時無効に上書きできます |
+| `PI_THINKING_TRANSLATE` | `auto` | `auto` は上の「仕組み」に書いた定期実行タスク・T3 Code のツール・子スレッド・非対話バッチ実行のターンで翻訳を省き、ほかのターンを翻訳します。`1`（または `true`・`on`）で常時翻訳、`0`（または `false`・`off`）で常時無効に上書きできます |
 | `PI_THINKING_SKIP_PATTERN` | 未設定 | `auto` のときに追加で翻訳を省くプロンプトの正規表現を指定します |
 | `PI_THINKING_DEBUG` | 未設定 | 翻訳の失敗などを書き出すファイルのパス |
 
