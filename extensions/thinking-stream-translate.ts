@@ -7,9 +7,11 @@
  * their original order. The final assistant message keeps the original thinking, so later
  * requests replay what the model actually produced.
  *
- * Automated turns sent by tools, other agents, scheduled tasks, or non-interactive batch
- * runners are detected on before_agent_start / steer input and passed through without
- * calling the translator model, preserving provider quota until a human interacts.
+ * In auto mode, before_agent_start and steer input decide whether a turn is translated, so turns
+ * that nobody reads live do not spend the translator's quota. Turns from T3 Code tools, scheduled
+ * tasks, and batch runners skip translation. Messages from agents in other T3 Code threads or linked
+ * environments are translated only in top-level T3 Code threads, identified by T3CODE_THREAD_ID.
+ * Delegated task completions keep the previous turn's decision.
  *
  * Environment:
  *   PI_THINKING_LANGUAGE      target language (default "Japanese")
@@ -21,8 +23,8 @@
  *                             accepts a single model id or provider:model pairs)
  *   PI_THINKING_SPLIT         "delta" translates each thinking delta, "paragraph" buffers text until a
  *                             blank line (default: "delta" for google-interactions, otherwise "paragraph")
- *   PI_THINKING_TRANSLATE     "auto" (default) skips automated turns, "1"/"true"/"on" always translates,
- *                             "0"/"false"/"off" disables translation
+ *   PI_THINKING_TRANSLATE     "auto" (default) applies the turn rules above,
+ *                             "1"/"true"/"on" always translates, "0"/"false"/"off" disables translation
  *   PI_THINKING_SKIP_PATTERN  optional regular expression matching additional automated prompts to skip
  *   PI_THINKING_DEBUG         file to append debug lines to (unset: no logging)
  */
@@ -68,14 +70,18 @@ const OWN_STREAM = Symbol.for("pi-thinking-stream-translate.streamSimple");
 // would alter the main session continuation or turn the translation into an agent turn.
 const PASSED_OPTIONS = ["apiKey", "headers", "env", "signal", "transport", "timeoutMs", "maxRetries", "maxRetryDelayMs"];
 
-// T3 Code prefixes messages sent through MCP tools, sibling agent threads, scheduled tasks,
-// and linked environments with one of four provenance headers ending in "not the user" or
-// "not from the user ...". Batch PTY runners append a machine result-file directive or send
-// a prompt-file pointer.
-const T3_AUTOMATED_HEADER = /^\[T3 Code: [^\]]*(?:not the user|not from the user)\b/;
+// T3 Code starts messages from agents in other threads or linked environments, its tools, and
+// scheduled tasks with a provenance header ending in "not the user" or "not from the user ...", and
+// gives delegated task and subagent threads these thread IDs. Agents in T3 Code start or message a
+// top-level thread for the user, while its tools also carry batch runs from outside T3 Code. Batch
+// runners append a machine result-file directive or send a pointer to a prompt file.
+const T3_PROVENANCE_HEADER = /^\[T3 Code: [^\]]*(?:not the user|not from the user)\b[^\]]*\]\s*/;
+const T3_AGENT_SENDER = /^\[T3 Code: (?:the agent in T3 thread |an agent in a linked environment )/;
+const T3_CHILD_THREAD = /^thread:(?:delegated-task|subagent):/;
 const BATCH_RESULT_FOOTER = /(?:^|\n)Write (?:the full result|JSON matching [^\n]+) to this absolute path:\n\/[^\n]+\s*$/;
-const BATCH_PROMPT_REFERENCE = /^Read and follow the full prompt in (?:this file:\n)?\/[^\n]+\/(?:orca|t3)-(?:full-)?prompt\s*$/;
-const DELEGATED_TASK_WAKEUP = /^Delegated task node:delegated-task:/;
+const BATCH_PROMPT_REFERENCE = /^Read and follow the full prompt in (?:this file:\n)?\/[^\n]*prompt\s*$/;
+const DELEGATED_TASK_WAKEUP =
+	/^Delegated task (?:node:delegated-task:|(?:"[^\n]*" )?\[(?:completed|failed|cancelled|interrupted)\]|\S+ reached a terminal state)/;
 
 export type TranslateMode = "auto" | "on" | "off";
 export type PromptClassification = "translate" | "skip" | "keep";
@@ -178,11 +184,17 @@ export function resolveTranslatorModel(
 	};
 }
 
-export function isAutomatedPrompt(text: string, customSkipPattern = process.env.PI_THINKING_SKIP_PATTERN): boolean {
+export function isAutomatedPrompt(
+	text: string,
+	customSkipPattern = process.env.PI_THINKING_SKIP_PATTERN,
+	threadId = process.env.T3CODE_THREAD_ID,
+): boolean {
 	const trimmed = text.trimStart();
-	if (T3_AUTOMATED_HEADER.test(trimmed)) return true;
-	if (BATCH_RESULT_FOOTER.test(trimmed)) return true;
-	if (BATCH_PROMPT_REFERENCE.test(trimmed)) return true;
+	const header = T3_PROVENANCE_HEADER.exec(trimmed);
+	if (header && (!T3_AGENT_SENDER.test(trimmed) || !threadId || T3_CHILD_THREAD.test(threadId))) return true;
+	const body = header ? trimmed.slice(header[0].length) : trimmed;
+	if (BATCH_RESULT_FOOTER.test(body)) return true;
+	if (BATCH_PROMPT_REFERENCE.test(body)) return true;
 	if (customSkipPattern) {
 		try {
 			if (new RegExp(customSkipPattern).test(trimmed)) return true;
@@ -193,9 +205,13 @@ export function isAutomatedPrompt(text: string, customSkipPattern = process.env.
 	return false;
 }
 
-export function classifyUserPrompt(text: string, customSkipPattern = process.env.PI_THINKING_SKIP_PATTERN): PromptClassification {
+export function classifyUserPrompt(
+	text: string,
+	customSkipPattern = process.env.PI_THINKING_SKIP_PATTERN,
+	threadId = process.env.T3CODE_THREAD_ID,
+): PromptClassification {
 	const trimmed = text.trimStart();
-	if (isAutomatedPrompt(trimmed, customSkipPattern)) return "skip";
+	if (isAutomatedPrompt(trimmed, customSkipPattern, threadId)) return "skip";
 	if (DELEGATED_TASK_WAKEUP.test(trimmed)) return "keep";
 	return "translate";
 }

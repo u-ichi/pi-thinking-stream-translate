@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] - 2026-12-29
+
+- Translate turns that an agent in another T3 Code thread or a linked environment sent to a T3 Code top-level thread, such as a thread that an agent launched or handed over. These turns are still skipped in T3 Code child threads (`T3CODE_THREAD_ID` starting with `thread:delegated-task:` or `thread:subagent:`) and when `T3CODE_THREAD_ID` is not set. Turns that T3 Code tools or scheduled tasks sent are still skipped in every thread, since T3 Code tools also carry batch runs from outside T3 Code.
+- Recognize a batch prompt that points to a prompt file after a T3 Code provenance header, and prompt files whose names end in `prompt`, such as `codex-prompt` and `continue-prompt`.
+- Recognize T3 Code's current delegated task completion message (`Delegated task "<title>" [<status>] in child thread ...`), so a wakeup keeps the decision of the previous turn again.
+
 ## [0.2.0] - 2026-12-29
 
 - Register Anthropic at startup and translate its thinking with `claude-haiku-5-5` by default.
